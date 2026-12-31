@@ -210,6 +210,7 @@ impl Window {
         layer_surface.set_size(width, height);
         layer_surface.set_exclusive_zone(-1);
         layer_surface.set_margin(0, 0, 0, 0);
+        layer_surface.set_keyboard_interactivity(KeyboardInteractivity::None);
         surface.set_input_region(None);
         surface.commit();
         Window {
@@ -488,7 +489,6 @@ impl LayerShellInputCapture {
         // another position may currently be captured
         if state.focused.as_ref().is_some_and(|w| w.pos == pos) {
             state.ungrab();
-            state.focused = None;
         }
         // remove all windows corresponding to this client
         state.active_windows.retain(|w| w.pos != pos);
@@ -599,7 +599,7 @@ impl State {
 
     fn ungrab(&mut self) {
         // ungrab surface
-        if let Some(window) = &self.focused {
+        if let Some(window) = self.focused.take() {
             window
                 .layer_surface
                 .set_keyboard_interactivity(KeyboardInteractivity::None);
@@ -763,6 +763,9 @@ impl State {
             log::info!(" * {output}");
         }
 
+        if self.focused.is_some() {
+            self.pointer_left();
+        }
         self.active_windows.clear();
 
         let active_positions = self.active_positions.iter().cloned().collect::<Vec<_>>();
