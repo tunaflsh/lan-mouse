@@ -65,7 +65,8 @@ pub struct InputCaptureProxy {
 enum CaptureRequest {
     Create(CaptureHandle, Position),
     Destroy(CaptureHandle),
-    Release,
+    Release(Option<Position>),
+    CenterPointer(Position),
     Reenable,
     Activate(Position),
 }
@@ -200,7 +201,20 @@ impl InputCaptureProxy {
     pub fn release(&mut self) {
         self.active = false;
         self.pressed_keys.clear();
-        self.released = self.request(CaptureRequest::Release);
+        self.released = self.request(CaptureRequest::Release(None));
+    }
+
+    /// Release the mouse and center the local pointer on the output facing `pos`.
+    pub fn release_and_center(&mut self, pos: Position) {
+        self.active = false;
+        self.pressed_keys.clear();
+        self.released = self.request(CaptureRequest::Release(Some(pos)));
+    }
+
+    /// Center the local pointer on the output facing `pos` without changing
+    /// capture state.
+    pub fn center_pointer(&mut self, pos: Position) {
+        self.request(CaptureRequest::CenterPointer(pos));
     }
 
     /// check whether the given keys are pressed
@@ -336,7 +350,9 @@ where
                         CaptureRequest::Reenable => break,
                         CaptureRequest::Create(h, p) => self.captures.push((h, p)),
                         CaptureRequest::Destroy(h) => self.captures.retain(|&(c, _)| c != h),
-                        CaptureRequest::Release => { /* nothing to do */ }
+                        CaptureRequest::Release(_) | CaptureRequest::CenterPointer(_) => {
+                            /* nothing to do */
+                        }
                         CaptureRequest::Activate(_) => {
                             log::warn!("cannot activate capture: input capture is disabled");
                         }
@@ -391,7 +407,12 @@ where
                         self.captures.retain(|&(c, _)| c != h);
                         capture.destroy(h).await?;
                     }
-                    CaptureRequest::Release => capture.release().await?,
+                    CaptureRequest::Release(center) => capture.release_and_center(center).await?,
+                    CaptureRequest::CenterPointer(pos) => {
+                        if let Err(e) = capture.center_pointer(pos) {
+                            log::warn!("could not center pointer on {pos} output: {e}");
+                        }
+                    }
                     CaptureRequest::Activate(pos) => {
                         if let Err(e) = capture.activate(pos).await {
                             // a backend that cannot be activated must not tear down the capture session
@@ -476,6 +497,9 @@ mod tests {
             tokio::task::yield_now().await;
             *self.terminated.lock().unwrap() = true;
             Ok(())
+        }
+        fn center_pointer(&mut self, _: Position) -> Result<(), CaptureError> {
+            Err(CaptureError::ActivateUnsupported)
         }
     }
 
@@ -775,6 +799,26 @@ mod tests {
             assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
             assert!(!proxy.can_activate());
             proxy.activate(Position::Left);
+            settle().await;
+            send(&tx, CaptureEvent::Begin);
+            let event = timeout(Duration::from_secs(1), proxy.event()).await;
+            assert_eq!(
+                event,
+                Ok(CaptureProxyEvent::Capture(1, CaptureEvent::Begin))
+            );
+            proxy.terminate().await;
+        })
+        .await
+    }
+
+    #[tokio::test]
+    async fn center_errors_do_not_disable_capture() {
+        local(async {
+            let (mut proxy, tx, _) = proxy();
+            proxy.create(1, Position::Left);
+            assert_eq!(proxy.event().await, CaptureProxyEvent::Enabled);
+            proxy.center_pointer(Position::Left);
+            proxy.release_and_center(Position::Left);
             settle().await;
             send(&tx, CaptureEvent::Begin);
             let event = timeout(Duration::from_secs(1), proxy.event()).await;

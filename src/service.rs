@@ -394,6 +394,7 @@ impl Service {
                 addr,
                 pos,
                 fingerprint,
+                center,
             } => {
                 // check if already registered
                 if !self.incoming_conns.contains(&addr) {
@@ -405,6 +406,9 @@ impl Service {
                     });
                 } else {
                     self.update_incoming(addr, pos, fingerprint);
+                }
+                if center {
+                    self.capture.center_pointer(pos);
                 }
             }
             EmulationEvent::Disconnected { addr } => {
@@ -454,11 +458,11 @@ impl Service {
 
     fn handle_capture_event(&mut self, event: ICaptureEvent) {
         match event {
-            ICaptureEvent::CaptureBegin(handle) => {
+            ICaptureEvent::CaptureBegin { handle, center } => {
                 // we entered the capture zone for an incoming connection
                 // => notify it that its capture should be released
                 if let Some(incoming) = self.incoming_conn_info.get(&handle) {
-                    self.emulation.send_leave_event(incoming.addr);
+                    self.emulation.send_leave_event(incoming.addr, center);
                 }
                 // the last lookup may have failed (e.g. network / mDNS not
                 // ready yet) or its result may be outdated (e.g. new DHCP
@@ -635,9 +639,10 @@ impl Service {
     /// the pointer onto its barrier (or otherwise starts a capture) and
     /// the regular enter handling takes over from there.
     fn enter(&mut self, pos: Position) {
-        // Barriers only exist for active clients: entering a position
-        // without one could not work by crossing the edge either.
-        if self.client_manager.client_at(pos).is_none() {
+        // Barriers exist for active outgoing clients and connected incoming peers.
+        let has_client = self.client_manager.client_at(pos).is_some()
+            || self.incoming_conn_info.values().any(|i| i.pos == pos);
+        if !has_client {
             let msg = format!("cannot enter {pos}: no active client at this position");
             log::warn!("{msg}");
             self.notify_frontend(FrontendEvent::Error(msg));

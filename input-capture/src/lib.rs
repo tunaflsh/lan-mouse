@@ -195,6 +195,34 @@ impl InputCapture {
         self.capture.release().await
     }
 
+    /// Release mouse and center the local pointer on the output facing `pos`
+    /// when `center` is set.
+    ///
+    /// Centering errors are logged instead of returned so a backend that
+    /// cannot position the pointer never disables capture.
+    pub async fn release_and_center(
+        &mut self,
+        center: Option<Position>,
+    ) -> Result<(), CaptureError> {
+        self.release().await?;
+        if let Some(pos) = center {
+            if let Err(e) = self.capture.center_pointer(pos) {
+                log::warn!("could not center pointer on {pos} output: {e}");
+            }
+        }
+        Ok(())
+    }
+
+    /// Center the local pointer on the output facing `pos`.
+    ///
+    /// Ignored while a capture is already active.
+    pub fn center_pointer(&mut self, pos: Position) -> Result<(), CaptureError> {
+        if self.active.is_some() {
+            return Ok(());
+        }
+        self.capture.center_pointer(pos)
+    }
+
     /// Start capturing at `pos` as if the pointer had moved onto the
     /// screen edge at that position. Used by frontends to enter a
     /// client from a key binding or IPC request instead of moving the
@@ -343,6 +371,14 @@ trait Capture: Stream<Item = Result<(Position, CaptureEvent), CaptureError>> + U
     /// whether [`Capture::activate`] is supported by this backend
     fn can_activate(&self) -> bool {
         false
+    }
+
+    /// center the local pointer on the output facing `pos`.
+    ///
+    /// Backends that do not support pointer positioning leave the default
+    /// no-op implementation in place.
+    fn center_pointer(&mut self, _pos: Position) -> Result<(), CaptureError> {
+        Ok(())
     }
 
     /// destroy the input capture
@@ -558,5 +594,113 @@ mod tests {
         assert!(capture.active_pos().is_some());
         assert!(capture.activate(Position::Right).await.is_ok());
         assert!(capture.activate(Position::Left).await.is_ok());
+    }
+
+    struct CenterRecordingCapture {
+        events: mpsc::Receiver<(Position, CaptureEvent)>,
+        calls: Arc<Mutex<Vec<&'static str>>>,
+        centered: Arc<Mutex<Vec<Position>>>,
+        fail_center: bool,
+    }
+
+    impl Stream for CenterRecordingCapture {
+        type Item = Result<(Position, CaptureEvent), CaptureError>;
+
+        fn poll_next(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Option<Self::Item>> {
+            self.events.poll_recv(cx).map(|e| e.map(Ok))
+        }
+    }
+
+    #[async_trait]
+    impl Capture for CenterRecordingCapture {
+        async fn create(&mut self, _: Position) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn destroy(&mut self, _: Position) -> Result<(), CaptureError> {
+            Ok(())
+        }
+        async fn release(&mut self) -> Result<(), CaptureError> {
+            self.calls.lock().unwrap().push("release");
+            Ok(())
+        }
+        fn center_pointer(&mut self, pos: Position) -> Result<(), CaptureError> {
+            self.calls.lock().unwrap().push("center");
+            self.centered.lock().unwrap().push(pos);
+            if self.fail_center {
+                Err(CaptureError::ActivateUnsupported)
+            } else {
+                Ok(())
+            }
+        }
+        async fn terminate(&mut self) -> Result<(), CaptureError> {
+            Ok(())
+        }
+    }
+
+    #[tokio::test]
+    async fn center_pointer_skips_when_active() {
+        let (tx, rx) = mpsc::channel(10);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let centered = Arc::new(Mutex::new(Vec::new()));
+        let mut capture = InputCapture {
+            capture: Box::new(CenterRecordingCapture {
+                events: rx,
+                calls: calls.clone(),
+                centered: centered.clone(),
+                fail_center: false,
+            }),
+            pressed_keys: Default::default(),
+            position_map: Default::default(),
+            id_map: Default::default(),
+            pending: Default::default(),
+            active: None,
+        };
+        capture.create(1, Position::Left).await.unwrap();
+
+        capture.center_pointer(Position::Left).unwrap();
+        assert_eq!(*centered.lock().unwrap(), vec![Position::Left]);
+
+        tx.send((Position::Left, CaptureEvent::Begin))
+            .await
+            .unwrap();
+        let event = timeout(Duration::from_secs(1), capture.next()).await;
+        assert_eq!(
+            event.expect("stalled").unwrap().unwrap(),
+            (1, CaptureEvent::Begin)
+        );
+        assert!(capture.active_pos().is_some());
+
+        capture.center_pointer(Position::Right).unwrap();
+        assert_eq!(*centered.lock().unwrap(), vec![Position::Left]);
+    }
+
+    #[tokio::test]
+    async fn release_and_center_releases_first_and_ignores_center_error() {
+        let (_tx, rx) = mpsc::channel(10);
+        let calls = Arc::new(Mutex::new(Vec::new()));
+        let centered = Arc::new(Mutex::new(Vec::new()));
+        let mut capture = InputCapture {
+            capture: Box::new(CenterRecordingCapture {
+                events: rx,
+                calls: calls.clone(),
+                centered: centered.clone(),
+                fail_center: true,
+            }),
+            pressed_keys: Default::default(),
+            position_map: Default::default(),
+            id_map: Default::default(),
+            pending: Default::default(),
+            active: Some(Position::Right),
+        };
+
+        assert!(
+            capture
+                .release_and_center(Some(Position::Right))
+                .await
+                .is_ok()
+        );
+        assert_eq!(*calls.lock().unwrap(), vec!["release", "center"]);
+        assert_eq!(*centered.lock().unwrap(), vec![Position::Right]);
+        assert!(capture.active_pos().is_none());
     }
 }

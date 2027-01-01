@@ -41,6 +41,8 @@ pub(crate) enum EmulationEvent {
         pos: lan_mouse_ipc::Position,
         /// certificate fingerprint of the connection
         fingerprint: String,
+        /// whether the entry was triggered explicitly and should center the pointer
+        center: bool,
     },
     /// connection closed
     Disconnected {
@@ -69,7 +71,7 @@ pub(crate) enum EmulationEvent {
 
 enum EmulationRequest {
     Reenable,
-    Release(SocketAddr),
+    Release(SocketAddr, bool),
     ChangePort(u16),
     Terminate,
 }
@@ -98,9 +100,9 @@ impl Emulation {
         }
     }
 
-    pub(crate) fn send_leave_event(&self, addr: SocketAddr) {
+    pub(crate) fn send_leave_event(&self, addr: SocketAddr, center: bool) {
         self.request_tx
-            .send(EmulationRequest::Release(addr))
+            .send(EmulationRequest::Release(addr, center))
             .expect("channel closed");
     }
 
@@ -141,6 +143,8 @@ struct Peer {
     /// serial of the last time it entered this device
     serial: Option<u32>,
     entered: bool,
+    /// whether the pending rejection asks the sender to center its pointer
+    leave_center: bool,
 }
 
 impl Peer {
@@ -150,6 +154,7 @@ impl Peer {
             last_response: Instant::now(),
             serial: None,
             entered: false,
+            leave_center: false,
         }
     }
 
@@ -161,6 +166,7 @@ impl Peer {
         }
         self.serial = Some(serial);
         self.entered = true;
+        self.leave_center = false;
         true
     }
 
@@ -171,12 +177,22 @@ impl Peer {
         }
         self.serial = Some(serial);
         self.entered = false;
+        self.leave_center = false;
         true
+    }
+
+    /// Marks the peer as released locally and returns whether it was entered.
+    fn mark_released(&mut self, center: bool) -> bool {
+        self.leave_center = center;
+        std::mem::take(&mut self.entered)
     }
 
     /// tells the device that we do not accept its input
     fn rejection(&self) -> ProtoEvent {
-        ProtoEvent::Leave(self.serial.unwrap_or(NOT_ENTERED))
+        ProtoEvent::Leave {
+            serial: self.serial.unwrap_or(NOT_ENTERED),
+            center: self.leave_center,
+        }
     }
 }
 
@@ -200,7 +216,7 @@ impl ListenTask {
                         let peer = peers.entry(addr).or_insert_with(|| Peer::new(handle));
                         peer.last_response = Instant::now();
                         match event {
-                            ProtoEvent::Enter { position, serial } => {
+                            ProtoEvent::Enter { position, serial, center } => {
                                 if !peer.enter(serial) {
                                     continue;
                                 }
@@ -209,10 +225,10 @@ impl ListenTask {
                                     self.event_tx.send(EmulationEvent::ReleaseNotify).expect("channel closed");
                                     // versions up to v0.12.0 wait for this before they send any input
                                     self.listener.reply(addr, ProtoEvent::Ack(serial)).await;
-                                    self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(position), fingerprint}).expect("channel closed");
+                                    self.event_tx.send(EmulationEvent::Entered{addr, pos: to_ipc_pos(position), fingerprint, center}).expect("channel closed");
                                 }
                             }
-                            ProtoEvent::Leave(serial) => {
+                            ProtoEvent::Leave { serial, .. } => {
                                 if peer.leave(serial) {
                                     self.emulation_proxy.remove(handle);
                                 }
@@ -267,10 +283,10 @@ impl ListenTask {
                     // reenable emulation
                     EmulationRequest::Reenable => self.emulation_proxy.reenable(),
                     // notify the other end that we hit a barrier (should release capture)
-                    EmulationRequest::Release(addr) => {
+                    EmulationRequest::Release(addr, center) => {
                         if let Some(peer) = peers.get_mut(&addr) {
                             // its key-up events are no longer accepted
-                            if std::mem::take(&mut peer.entered) {
+                            if peer.mark_released(center) {
                                 self.emulation_proxy.remove(peer.handle);
                             }
                             self.listener.reply(addr, peer.rejection()).await;
@@ -320,7 +336,13 @@ mod tests {
     #[test]
     fn repeated_and_late_events_are_ignored() {
         let mut peer = Peer::new(0);
-        assert_eq!(peer.rejection(), ProtoEvent::Leave(NOT_ENTERED));
+        assert_eq!(
+            peer.rejection(),
+            ProtoEvent::Leave {
+                serial: NOT_ENTERED,
+                center: false,
+            }
+        );
         assert!(peer.enter(1));
         // repeated
         assert!(!peer.enter(1));
@@ -335,7 +357,13 @@ mod tests {
         assert!(!peer.enter(2));
         assert!(!peer.enter(1));
         assert!(!peer.entered);
-        assert_eq!(peer.rejection(), ProtoEvent::Leave(2));
+        assert_eq!(
+            peer.rejection(),
+            ProtoEvent::Leave {
+                serial: 2,
+                center: false,
+            }
+        );
 
         // `Enter` got lost
         assert!(peer.leave(3));
@@ -351,7 +379,47 @@ mod tests {
             assert!(peer.entered);
             assert!(peer.leave(0));
             assert!(!peer.entered);
-            assert_eq!(peer.rejection(), ProtoEvent::Leave(0));
+            assert_eq!(
+                peer.rejection(),
+                ProtoEvent::Leave {
+                    serial: 0,
+                    center: false,
+                }
+            );
         }
+    }
+
+    #[test]
+    fn release_center_flag_persists_until_next_enter_or_leave() {
+        let mut peer = Peer::new(0);
+        assert!(peer.enter(1));
+        assert!(peer.mark_released(true));
+        assert!(!peer.entered);
+        assert_eq!(
+            peer.rejection(),
+            ProtoEvent::Leave {
+                serial: 1,
+                center: true,
+            }
+        );
+
+        assert!(peer.enter(2));
+        assert_eq!(
+            peer.rejection(),
+            ProtoEvent::Leave {
+                serial: 2,
+                center: false,
+            }
+        );
+
+        assert!(peer.mark_released(true));
+        assert!(peer.leave(3));
+        assert_eq!(
+            peer.rejection(),
+            ProtoEvent::Leave {
+                serial: 3,
+                center: false,
+            }
+        );
     }
 }

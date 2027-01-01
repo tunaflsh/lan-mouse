@@ -29,6 +29,8 @@ pub enum CaptureError {
     ActivationClosed,
     #[error("no capture is registered at position `{0}`")]
     NoCaptureAtPosition(crate::Position),
+    #[error("no output available for position `{0}`")]
+    NoOutputAtPosition(crate::Position),
     #[error("the capture backend cannot be activated without crossing a screen edge")]
     ActivateUnsupported,
     #[error("libei stream was closed")]

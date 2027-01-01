@@ -54,13 +54,27 @@ pub enum ProtoEvent {
     /// Notify a client that the cursor entered its region at the given position.
     /// The serial increases every time a client is entered. It is 0 for versions
     /// up to v0.12.0, which do not send it and ignore it when receiving.
-    Enter { position: Position, serial: u32 },
+    /// `center` is `true` when the transition was triggered explicitly, e.g.
+    /// via IPC instead of crossing the screen edge, asking the receiving peer
+    /// to center its pointer on the output facing that edge. Versions without
+    /// this flag omit the trailing byte (decoded as `false`) and ignore extra
+    /// trailing bytes.
+    Enter {
+        position: Position,
+        serial: u32,
+        center: bool,
+    },
     /// Sent to a client: the cursor left its region.
     /// Sent by a client: input is not accepted, because the given entry is over.
     /// If the client was entered again since, it did not receive the new
     /// [`ProtoEvent::Enter`]. The serial is 0 for versions up to v0.12.0
     /// and [`NOT_ENTERED`] if the client was never entered.
-    Leave(u32),
+    /// `center` is `true` when the return was triggered explicitly, e.g. via
+    /// IPC instead of crossing the screen edge, asking the sender to center
+    /// its pointer on the output facing that edge. Versions without this flag
+    /// omit the trailing byte (decoded as `false`) and ignore extra trailing
+    /// bytes.
+    Leave { serial: u32, center: bool },
     /// Acknowledge an [`ProtoEvent::Enter`]. Versions up to v0.12.0
     /// do not send any input before they receive it.
     Ack(u32),
@@ -87,8 +101,24 @@ pub enum ProtoEvent {
 impl Display for ProtoEvent {
     fn fmt(&self, f: &mut Formatter<'_>) -> std::fmt::Result {
         match self {
-            ProtoEvent::Enter { position, serial } => write!(f, "Enter({position}, {serial})"),
-            ProtoEvent::Leave(s) => write!(f, "Leave({s})"),
+            ProtoEvent::Enter {
+                position,
+                serial,
+                center,
+            } => {
+                if *center {
+                    write!(f, "Enter({position}, {serial}, center)")
+                } else {
+                    write!(f, "Enter({position}, {serial})")
+                }
+            }
+            ProtoEvent::Leave { serial, center } => {
+                if *center {
+                    write!(f, "Leave({serial}, center)")
+                } else {
+                    write!(f, "Leave({serial})")
+                }
+            }
             ProtoEvent::Ack(s) => write!(f, "Ack({s})"),
             ProtoEvent::Input(e) => write!(f, "{e}"),
             ProtoEvent::Ping => write!(f, "ping"),
@@ -142,7 +172,7 @@ impl ProtoEvent {
             ProtoEvent::Ping => EventType::Ping,
             ProtoEvent::Pong(_) => EventType::Pong,
             ProtoEvent::Enter { .. } => EventType::Enter,
-            ProtoEvent::Leave(_) => EventType::Leave,
+            ProtoEvent::Leave { .. } => EventType::Leave,
             ProtoEvent::Ack(_) => EventType::Ack,
             ProtoEvent::Hello { .. } => EventType::Hello,
         }
@@ -199,8 +229,12 @@ impl TryFrom<[u8; MAX_EVENT_SIZE]> for ProtoEvent {
             EventType::Enter => Ok(Self::Enter {
                 position: decode_u8(&mut buf)?.try_into()?,
                 serial: decode_u32(&mut buf)?,
+                center: decode_u8(&mut buf)? != 0,
             }),
-            EventType::Leave => Ok(Self::Leave(decode_u32(&mut buf)?)),
+            EventType::Leave => Ok(Self::Leave {
+                serial: decode_u32(&mut buf)?,
+                center: decode_u8(&mut buf)? != 0,
+            }),
             EventType::Ack => Ok(Self::Ack(decode_u32(&mut buf)?)),
             EventType::Hello => {
                 let mut commit = [0u8; 8];
@@ -270,11 +304,23 @@ impl From<ProtoEvent> for ([u8; MAX_EVENT_SIZE], usize) {
                 },
                 ProtoEvent::Ping => {}
                 ProtoEvent::Pong(alive) => encode_u8(buf, len, alive as u8),
-                ProtoEvent::Enter { position, serial } => {
+                ProtoEvent::Enter {
+                    position,
+                    serial,
+                    center,
+                } => {
                     encode_u8(buf, len, position as u8);
                     encode_u32(buf, len, serial);
+                    if center {
+                        encode_u8(buf, len, 1);
+                    }
                 }
-                ProtoEvent::Leave(serial) => encode_u32(buf, len, serial),
+                ProtoEvent::Leave { serial, center } => {
+                    encode_u32(buf, len, serial);
+                    if center {
+                        encode_u8(buf, len, 1);
+                    }
+                }
                 ProtoEvent::Ack(serial) => encode_u32(buf, len, serial),
                 ProtoEvent::Hello { commit } => {
                     for b in commit.iter() {

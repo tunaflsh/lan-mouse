@@ -81,10 +81,32 @@ fn golden() -> Vec<(ProtoEvent, Vec<u8>)> {
             ProtoEvent::Enter {
                 position: Position::Right,
                 serial: 0x0102_0304,
+                center: false,
             },
             vec![8, 1, 1, 2, 3, 4],
         ),
-        (ProtoEvent::Leave(0x0102_0304), vec![9, 1, 2, 3, 4]),
+        (
+            ProtoEvent::Enter {
+                position: Position::Right,
+                serial: 0x0102_0304,
+                center: true,
+            },
+            vec![8, 1, 1, 2, 3, 4, 1],
+        ),
+        (
+            ProtoEvent::Leave {
+                serial: 0x0102_0304,
+                center: false,
+            },
+            vec![9, 1, 2, 3, 4],
+        ),
+        (
+            ProtoEvent::Leave {
+                serial: 0x0102_0304,
+                center: true,
+            },
+            vec![9, 1, 2, 3, 4, 1],
+        ),
         (ProtoEvent::Ack(7), vec![10, 0, 0, 0, 7]),
         (
             ProtoEvent::Hello {
@@ -115,8 +137,19 @@ fn enter_without_serial() {
     let expected = ProtoEvent::Enter {
         position: Position::Right,
         serial: 0,
+        center: false,
     };
     assert_eq!(decode(&[8, 1]).unwrap(), expected);
+}
+
+#[test]
+fn leave_without_serial() {
+    // sent by versions up to v0.12.0
+    let expected = ProtoEvent::Leave {
+        serial: 0,
+        center: false,
+    };
+    assert_eq!(decode(&[9]).unwrap(), expected);
 }
 
 #[test]
@@ -164,16 +197,31 @@ fn round_trip_edge_values() {
         ProtoEvent::Enter {
             position: Position::Left,
             serial: 0,
+            center: false,
         },
         ProtoEvent::Enter {
             position: Position::Top,
             serial: 1,
+            center: true,
         },
         ProtoEvent::Enter {
             position: Position::Bottom,
             serial: u32::MAX,
+            center: false,
         },
-        ProtoEvent::Leave(NOT_ENTERED),
+        ProtoEvent::Enter {
+            position: Position::Bottom,
+            serial: u32::MAX,
+            center: true,
+        },
+        ProtoEvent::Leave {
+            serial: NOT_ENTERED,
+            center: false,
+        },
+        ProtoEvent::Leave {
+            serial: NOT_ENTERED,
+            center: true,
+        },
         ProtoEvent::Ack(0),
         ProtoEvent::Hello { commit: [0xff; 8] },
     ];

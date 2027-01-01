@@ -419,6 +419,7 @@ mod tests {
         let enter = ProtoEvent::Enter {
             position: Position::Left,
             serial: 1,
+            center: false,
         };
         while connection.send(enter, handle).await.is_err() {
             tokio::time::sleep(Duration::from_millis(20)).await;

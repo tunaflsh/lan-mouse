@@ -1,5 +1,6 @@
 use std::{
     cell::Cell,
+    collections::HashSet,
     sync::{Arc, Mutex},
     time::{Duration, Instant},
 };
@@ -24,7 +25,7 @@ pub(crate) struct Capture {
 
 pub(crate) enum ICaptureEvent {
     /// a client was entered
-    CaptureBegin(CaptureHandle),
+    CaptureBegin { handle: CaptureHandle, center: bool },
     /// capture disabled
     CaptureDisabled,
     /// capture disabled
@@ -68,6 +69,8 @@ enum CaptureRequest {
     Reenable,
     /// start capturing at a position without a pointer crossing
     Activate(lan_mouse_ipc::Position),
+    /// center the local pointer on the output facing `pos`
+    CenterPointer(lan_mouse_ipc::Position),
     /// set release bind
     SetReleaseBind(Vec<scancode::Linux>),
 }
@@ -93,6 +96,8 @@ impl Capture {
             request_rx,
             release_bind,
             serial: 0,
+            ipc_begin: IpcTracker::default(),
+            ipc_active_pos: None,
         };
         let task = spawn_local(capture_task.run());
         Self {
@@ -154,6 +159,13 @@ impl Capture {
             .expect("channel closed");
     }
 
+    /// center the local pointer on the output facing `pos`.
+    pub(crate) fn center_pointer(&self, pos: lan_mouse_ipc::Position) {
+        self.request_tx
+            .send(CaptureRequest::CenterPointer(pos))
+            .expect("channel closed");
+    }
+
     pub(crate) async fn event(&mut self) -> ICaptureEvent {
         self.event_rx.recv().await.expect("channel closed")
     }
@@ -180,6 +192,61 @@ macro_rules! debounce {
     };
 }
 
+const IPC_ENTER_TIMEOUT: Duration = Duration::from_secs(2);
+
+struct PendingIpcBegin {
+    pos: Position,
+    at: Instant,
+    seen: HashSet<CaptureHandle>,
+}
+
+/// Tracks an explicit IPC activation across all handles sharing the same
+/// position during the `CaptureEvent::Begin` fan-out.
+#[derive(Default)]
+struct IpcTracker {
+    pending: Option<PendingIpcBegin>,
+}
+
+impl IpcTracker {
+    fn arm(&mut self, pos: Position, now: Instant) {
+        self.pending = Some(PendingIpcBegin {
+            pos,
+            at: now,
+            seen: HashSet::new(),
+        });
+    }
+
+    fn clear(&mut self) {
+        self.pending = None;
+    }
+
+    fn take_begin(
+        &mut self,
+        handle: CaptureHandle,
+        pos: Position,
+        now: Instant,
+        handles_at_pos: impl Iterator<Item = CaptureHandle>,
+    ) -> bool {
+        let Some(pending) = self.pending.as_mut() else {
+            return false;
+        };
+        if pending.pos != pos
+            || now.saturating_duration_since(pending.at) >= IPC_ENTER_TIMEOUT
+            || !pending.seen.insert(handle)
+        {
+            self.pending = None;
+            return false;
+        }
+        let all_seen = handles_at_pos
+            .into_iter()
+            .all(|h| pending.seen.contains(&h));
+        if all_seen {
+            self.pending = None;
+        }
+        true
+    }
+}
+
 struct CaptureTask {
     active_client: Option<CaptureHandle>,
     capture: InputCaptureProxy,
@@ -191,6 +258,8 @@ struct CaptureTask {
     request_rx: Receiver<CaptureRequest>,
     /// serial of the last [`ProtoEvent::Enter`]
     serial: u32,
+    ipc_begin: IpcTracker,
+    ipc_active_pos: Option<Position>,
 }
 
 impl CaptureTask {
@@ -254,13 +323,20 @@ impl CaptureTask {
     async fn handle_request(&mut self, request: CaptureRequest) {
         match request {
             CaptureRequest::Reenable => self.capture.reenable(),
-            CaptureRequest::Release => self.release_capture().await,
+            CaptureRequest::Release => self.release_capture_with(true, None).await,
+            CaptureRequest::CenterPointer(pos) => {
+                self.capture.center_pointer(to_capture_pos(pos));
+            }
             CaptureRequest::Activate(pos) => {
                 if self.active_client.is_some() {
                     log::debug!("already capturing, ignoring activate request for {pos}");
                 } else {
                     log::info!("activating capture at {pos}");
-                    self.capture.activate(to_capture_pos(pos));
+                    let capture_pos = to_capture_pos(pos);
+                    if self.capture.can_activate() {
+                        self.ipc_begin.arm(capture_pos, Instant::now());
+                    }
+                    self.capture.activate(capture_pos);
                 }
             }
             CaptureRequest::Create(h, p, t) => {
@@ -276,7 +352,8 @@ impl CaptureTask {
                 // `cli deactivate` (or a hostname change
                 // re-creating the client) would skip leave_hook.
                 if self.active_client == Some(h) {
-                    self.release_capture().await;
+                    let center = self.ipc_active_pos;
+                    self.release_capture_with(true, center).await;
                 }
                 self.remove_capture(h);
                 self.capture.destroy(h);
@@ -292,11 +369,12 @@ impl CaptureTask {
         }
 
         // only `Leave` is relevant
-        if let ProtoEvent::Leave(serial) = event {
+        if let ProtoEvent::Leave { serial, center } = event {
             // older versions always send 0
             if serial == 0 || serial == self.serial {
+                let center_pos = center.then(|| self.get_pos(handle));
                 log::info!("releasing capture: left remote client device region");
-                self.release_capture().await;
+                self.release_capture_with(true, center_pos).await;
             } else {
                 // refers to an earlier entry => `Enter` got lost or did not arrive yet
                 log::debug!("client {handle} does not know that it was entered");
@@ -309,6 +387,7 @@ impl CaptureTask {
         ProtoEvent::Enter {
             position: to_proto_pos(self.get_pos(handle).opposite()),
             serial: self.serial,
+            center: self.ipc_active_pos.is_some(),
         }
     }
 
@@ -317,11 +396,25 @@ impl CaptureTask {
 
         if self.capture.keys_pressed(&self.release_bind) {
             log::info!("releasing capture: release-bind pressed");
-            return self.release_capture().await;
+            let center = self.ipc_active_pos;
+            return self.release_capture_with(true, center).await;
         }
 
+        let mut is_ipc_begin = false;
         if event == CaptureEvent::Begin {
-            self.send_event(ICaptureEvent::CaptureBegin(handle));
+            let pos = self.get_pos(handle);
+            let handles_at_pos = self
+                .captures
+                .iter()
+                .filter(|&&(_, p, _)| p == pos)
+                .map(|&(h, _, _)| h);
+            is_ipc_begin = self
+                .ipc_begin
+                .take_begin(handle, pos, Instant::now(), handles_at_pos);
+            self.send_event(ICaptureEvent::CaptureBegin {
+                handle,
+                center: is_ipc_begin,
+            });
             // already released, e.g. by another capture at this position
             if !self.capture.is_active() {
                 return;
@@ -343,6 +436,7 @@ impl CaptureTask {
         match event {
             CaptureEvent::Begin => {
                 self.serial += 1;
+                self.ipc_active_pos = is_ipc_begin.then(|| self.get_pos(handle));
                 // activated a new client
                 if self.send(self.enter_event(handle), handle).await
                     && self.active_client.replace(handle) != Some(handle)
@@ -355,7 +449,7 @@ impl CaptureTask {
             }
             CaptureEvent::End => {
                 log::info!("releasing capture: no longer capturing");
-                self.release_capture().await;
+                self.release_capture_with(true, None).await;
             }
         }
     }
@@ -372,16 +466,19 @@ impl CaptureTask {
             // Begin from a different handle). The send just failed, so
             // skip the key-up/Leave messages: they fail the same way and
             // each logs a warning on every edge crossing.
-            self.release_capture_with(false).await;
+            let center = self.ipc_active_pos;
+            self.release_capture_with(false, center).await;
         }
         result.is_ok()
     }
 
     async fn release_capture(&mut self) {
-        self.release_capture_with(true).await
+        self.release_capture_with(true, None).await
     }
 
-    async fn release_capture_with(&mut self, notify_peer: bool) {
+    async fn release_capture_with(&mut self, notify_peer: bool, center: Option<Position>) {
+        self.ipc_begin.clear();
+        self.ipc_active_pos = None;
         // If we have an active client, notify them we're leaving
         if let Some(handle) = self.active_client.take() {
             // Surface the leave to the service layer so it can fire
@@ -391,7 +488,7 @@ impl CaptureTask {
             self.send_event(ICaptureEvent::ClientLeft(handle));
             if !notify_peer {
                 self.capture.take_pressed_keys();
-                self.capture.release();
+                self.release_local_capture(center);
                 return;
             }
             // Synthesize key-up events for every key still held in the
@@ -430,11 +527,29 @@ impl CaptureTask {
             }
 
             log::info!("sending Leave event to client {handle}");
-            if let Err(e) = self.conn.send(ProtoEvent::Leave(self.serial), handle).await {
+            if let Err(e) = self
+                .conn
+                .send(
+                    ProtoEvent::Leave {
+                        serial: self.serial,
+                        center: false,
+                    },
+                    handle,
+                )
+                .await
+            {
                 log::warn!("failed to send Leave to client {handle}: {e}");
             }
         }
-        self.capture.release();
+        self.release_local_capture(center);
+    }
+
+    fn release_local_capture(&mut self, center: Option<Position>) {
+        if let Some(pos) = center {
+            self.capture.release_and_center(pos);
+        } else {
+            self.capture.release();
+        }
     }
 }
 
@@ -457,5 +572,51 @@ fn to_proto_pos(pos: input_capture::Position) -> lan_mouse_proto::Position {
         input_capture::Position::Right => lan_mouse_proto::Position::Right,
         input_capture::Position::Top => lan_mouse_proto::Position::Top,
         input_capture::Position::Bottom => lan_mouse_proto::Position::Bottom,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ipc_tracker_consumes_single_handle() {
+        let now = Instant::now();
+        let mut tracker = IpcTracker::default();
+        tracker.arm(Position::Right, now);
+
+        assert!(tracker.take_begin(1, Position::Right, now, [1].into_iter()));
+        assert!(!tracker.take_begin(1, Position::Right, now, [1].into_iter()));
+    }
+
+    #[test]
+    fn ipc_tracker_fans_out_to_sibling_handles_in_either_order() {
+        let now = Instant::now();
+        for order in [[1, 2], [2, 1]] {
+            let mut tracker = IpcTracker::default();
+            tracker.arm(Position::Left, now);
+
+            assert!(tracker.take_begin(order[0], Position::Left, now, order.into_iter()));
+            assert!(tracker.take_begin(order[1], Position::Left, now, order.into_iter()));
+            assert!(!tracker.take_begin(order[0], Position::Left, now, order.into_iter()));
+        }
+    }
+
+    #[test]
+    fn ipc_tracker_rejects_wrong_edge_timeout_and_repeated_handle() {
+        let now = Instant::now();
+        let mut tracker = IpcTracker::default();
+
+        tracker.arm(Position::Left, now);
+        assert!(!tracker.take_begin(1, Position::Right, now, [1].into_iter()));
+        assert!(!tracker.take_begin(1, Position::Left, now, [1].into_iter()));
+
+        tracker.arm(Position::Left, now);
+        assert!(!tracker.take_begin(1, Position::Left, now + IPC_ENTER_TIMEOUT, [1].into_iter()));
+
+        tracker.arm(Position::Left, now);
+        assert!(tracker.take_begin(1, Position::Left, now, [1, 2].into_iter()));
+        assert!(!tracker.take_begin(1, Position::Left, now, [1, 2].into_iter()));
+        assert!(!tracker.take_begin(2, Position::Left, now, [1, 2].into_iter()));
     }
 }

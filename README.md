@@ -368,6 +368,14 @@ lan-mouse cli right
 like the `position` option in the configuration file. The release bind still
 returns control to the local machine.
 
+Entries and returns triggered via `enter` set a `center` flag on the protocol
+`Enter`/`Leave` events so the receiving device automatically centers its pointer
+on the output facing that edge. Returning via the release bind after an
+IPC-triggered entry likewise centers the local pointer on the output facing that
+edge. Automatic centering uses each device's own output geometry and
+multi-monitor layout through `layer-shell` and `wlr-virtual-pointer`; physical
+edge crossings leave pointer positioning unchanged.
+
 This is useful for keyboard-driven setups and for compositors where reaching the
 screen edge is impractical. For example in niri:
 
