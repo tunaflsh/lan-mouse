@@ -36,6 +36,12 @@ edge crossing: the `layer-shell` backend warps the pointer onto its barrier with
 compositor hands it a session, so it leaves the default implementation and
 reports `CaptureError::ActivateUnsupported`.
 
+For IPC-triggered transitions, `InputCapture::center_pointer(pos)` centers the
+pointer on the output facing `pos` using the receiver's own layout geometry, and
+`InputCapture::release_and_center(center)` ungrabs before centering so any
+pointer lock is cleared first. Centering errors are logged without disabling
+capture.
+
 ### Emitter
 The event emitter serializes events and sends them over the network
 to the correct client.
@@ -99,4 +105,7 @@ the sender sends `Leave` or the cursor returns to the sender, in which case the 
 - Any other input is ignored and answered with a `Leave` that contains the number of the last entry
 the receiver knows about. If this is the current one, the sender releases its capture. Otherwise the
 `Enter` got lost and the sender repeats it.
+- Explicit IPC entries and returns append a trailing `center` flag byte (`1`) to `Enter` and `Leave`
+so the receiving peer centers its pointer on the output facing that edge. Normal edge crossings omit
+the byte and older peers decode missing trailing bytes as `false`.
 

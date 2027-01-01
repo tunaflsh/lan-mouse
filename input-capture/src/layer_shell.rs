@@ -232,20 +232,41 @@ impl Drop for Window {
     }
 }
 
+fn edge_coord((x, y, w, h): Rect, pos: Position) -> i32 {
+    match pos {
+        Position::Left => x,
+        Position::Right => x + w,
+        Position::Top => y,
+        Position::Bottom => y + h,
+    }
+}
+
+fn outer_output_rects(rects: &[Rect], pos: Position) -> Vec<Rect> {
+    let valid: Vec<Rect> = rects
+        .iter()
+        .copied()
+        .filter(|(_, _, w, h)| *w > 0 && *h > 0)
+        .collect();
+    let opposite_edges: Vec<i32> = valid
+        .iter()
+        .map(|&r| edge_coord(r, pos.opposite()))
+        .collect();
+    valid
+        .into_iter()
+        .filter(|&r| {
+            let edge = edge_coord(r, pos);
+            !opposite_edges.contains(&edge)
+        })
+        .collect()
+}
+
 fn get_edges(outputs: &[Output], pos: Position) -> Vec<(Output, i32)> {
     outputs
         .iter()
         .filter_map(|output| {
             output.info.as_ref().map(|info| {
-                (
-                    output.clone(),
-                    match pos {
-                        Position::Left => info.position.0,
-                        Position::Right => info.position.0 + info.size.0,
-                        Position::Top => info.position.1,
-                        Position::Bottom => info.position.1 + info.size.1,
-                    },
-                )
+                let rect = (info.position.0, info.position.1, info.size.0, info.size.1);
+                (output.clone(), edge_coord(rect, pos))
             })
         })
         .collect()
@@ -334,23 +355,12 @@ fn approach_point(pos: Position, (x, y, w, h): Rect) -> (f64, f64) {
     }
 }
 
-const RELEASE_INSET: f64 = 540.0;
-
-/// Point inside the output where the pointer is parked after releasing a
-/// capture started by [`State::activate`].
-///
-/// Clamped to half the output span so smaller displays land at their
-/// center instead of crossing into an opposite edge or another output.
-fn release_inset_point(pos: Position, (x, y, w, h): Rect) -> (f64, f64) {
-    let (x, y, w, h) = (f64::from(x), f64::from(y), f64::from(w), f64::from(h));
-    let inset_x = RELEASE_INSET.min(w / 2.0);
-    let inset_y = RELEASE_INSET.min(h / 2.0);
-    match pos {
-        Position::Left => (x + inset_x, y + h / 2.0),
-        Position::Right => (x + w - inset_x, y + h / 2.0),
-        Position::Top => (x + w / 2.0, y + inset_y),
-        Position::Bottom => (x + w / 2.0, y + h - inset_y),
-    }
+/// Center of the given output rectangle in logical layout space.
+fn center_point((x, y, w, h): Rect) -> (f64, f64) {
+    (
+        f64::from(x) + f64::from(w) / 2.0,
+        f64::from(y) + f64::from(h) / 2.0,
+    )
 }
 
 /// Resolution used to express an absolute position as a fraction of the
@@ -644,6 +654,55 @@ impl State {
         self.ungrab();
     }
 
+    fn output_rect_for(&self, pos: Position) -> Option<Rect> {
+        if let Some(window) = self.active_windows.iter().find(|w| w.pos == pos) {
+            return Some(window.output_rect);
+        }
+        let rects: Vec<Rect> = self
+            .outputs
+            .iter()
+            .filter_map(|o| o.info.as_ref())
+            .map(|i| (i.position.0, i.position.1, i.size.0, i.size.1))
+            .collect();
+        outer_output_rects(&rects, pos).into_iter().next()
+    }
+
+    fn warp_points(
+        &mut self,
+        points: &[(f64, f64)],
+        layout: Rect,
+        pos: Position,
+    ) -> Result<(), CaptureError> {
+        let manager = self
+            .globals
+            .virtual_pointer_manager
+            .clone()
+            .ok_or(CaptureError::ActivateUnsupported)?;
+        if self.virtual_pointer.is_none() {
+            self.virtual_pointer = Some(manager.create_virtual_pointer(None, &self.qh, ()));
+        }
+        let pointer = self.virtual_pointer.as_ref().expect("virtual pointer");
+
+        let now = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_millis() as u32;
+
+        for &point in points {
+            let (x, y) =
+                normalize_point(point, layout).ok_or(CaptureError::NoOutputAtPosition(pos))?;
+            pointer.motion_absolute(
+                now,
+                x,
+                y,
+                ABSOLUTE_MOTION_RESOLUTION,
+                ABSOLUTE_MOTION_RESOLUTION,
+            );
+            pointer.frame();
+        }
+        Ok(())
+    }
+
     /// Move the pointer onto the barrier at `pos` so the regular enter
     /// handling starts a capture.
     fn activate(&mut self, pos: Position) -> Result<(), CaptureError> {
@@ -655,81 +714,30 @@ impl State {
             .ok_or(CaptureError::NoCaptureAtPosition(pos))?;
         let layout = layout_box(&self.outputs).ok_or(CaptureError::NoCaptureAtPosition(pos))?;
 
-        let manager = self
-            .globals
-            .virtual_pointer_manager
-            .clone()
-            .ok_or(CaptureError::ActivateUnsupported)?;
-        if self.virtual_pointer.is_none() {
-            self.virtual_pointer = Some(manager.create_virtual_pointer(None, &self.qh, ()));
-        }
-        let pointer = self.virtual_pointer.as_ref().expect("virtual pointer");
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u32;
-
         // Move just inside the output first: if the pointer already rests
         // on the 1px strip, warping straight to the strip is a no-op and
         // the compositor does not send another `wl_pointer.enter`.
-        for point in [
-            approach_point(pos, window.output_rect),
-            barrier_point(pos, window.output_rect),
-        ] {
-            let (x, y) =
-                normalize_point(point, layout).ok_or(CaptureError::NoCaptureAtPosition(pos))?;
-            pointer.motion_absolute(
-                now,
-                x,
-                y,
-                ABSOLUTE_MOTION_RESOLUTION,
-                ABSOLUTE_MOTION_RESOLUTION,
-            );
-            pointer.frame();
-        }
+        self.warp_points(
+            &[
+                approach_point(pos, window.output_rect),
+                barrier_point(pos, window.output_rect),
+            ],
+            layout,
+            pos,
+        )?;
 
         log::info!("moving pointer to the {pos} barrier to activate capture");
         Ok(())
     }
 
-    /// Move the pointer away from the barrier at `pos` after releasing an
-    /// IPC-triggered capture so it does not stay parked on the 1px strip.
-    fn inset_pointer(&mut self, pos: Position) -> Result<(), CaptureError> {
-        let window = self
-            .active_windows
-            .iter()
-            .find(|w| w.pos == pos)
-            .cloned()
-            .ok_or(CaptureError::NoCaptureAtPosition(pos))?;
-        let layout = layout_box(&self.outputs).ok_or(CaptureError::NoCaptureAtPosition(pos))?;
-
-        let manager = self
-            .globals
-            .virtual_pointer_manager
-            .clone()
-            .ok_or(CaptureError::ActivateUnsupported)?;
-        if self.virtual_pointer.is_none() {
-            self.virtual_pointer = Some(manager.create_virtual_pointer(None, &self.qh, ()));
-        }
-        let pointer = self.virtual_pointer.as_ref().expect("virtual pointer");
-
-        let now = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap_or_default()
-            .as_millis() as u32;
-        let point = release_inset_point(pos, window.output_rect);
-        let (x, y) =
-            normalize_point(point, layout).ok_or(CaptureError::NoCaptureAtPosition(pos))?;
-        pointer.motion_absolute(
-            now,
-            x,
-            y,
-            ABSOLUTE_MOTION_RESOLUTION,
-            ABSOLUTE_MOTION_RESOLUTION,
-        );
-        pointer.frame();
-        log::info!("moving pointer inward from the {pos} barrier after release");
+    /// Center the pointer on the output facing `pos`.
+    fn center_pointer(&mut self, pos: Position) -> Result<(), CaptureError> {
+        let output_rect = self
+            .output_rect_for(pos)
+            .ok_or(CaptureError::NoOutputAtPosition(pos))?;
+        let layout = layout_box(&self.outputs).ok_or(CaptureError::NoOutputAtPosition(pos))?;
+        self.warp_points(&[center_point(output_rect)], layout, pos)?;
+        log::info!("centering pointer on the {pos} output");
         Ok(())
     }
 
@@ -872,9 +880,9 @@ impl Capture for LayerShellInputCapture {
             .is_some()
     }
 
-    fn inset_pointer(&mut self, pos: Position) -> Result<(), CaptureError> {
+    fn center_pointer(&mut self, pos: Position) -> Result<(), CaptureError> {
         let inner = self.0.get_mut();
-        inner.state.inset_pointer(pos)?;
+        inner.state.center_pointer(pos)?;
         Ok(inner.flush_events()?)
     }
 
@@ -1311,26 +1319,6 @@ mod tests {
     }
 
     #[test]
-    fn release_inset_points_move_inward_and_clamp_to_center() {
-        assert_eq!(release_inset_point(Position::Left, OUTPUT), (640.0, 590.0));
-        assert_eq!(
-            release_inset_point(Position::Right, OUTPUT),
-            (1480.0, 590.0)
-        );
-        assert_eq!(release_inset_point(Position::Top, OUTPUT), (1060.0, 590.0));
-        assert_eq!(
-            release_inset_point(Position::Bottom, OUTPUT),
-            (1060.0, 590.0)
-        );
-
-        let small: Rect = (0, 0, 800, 600);
-        assert_eq!(release_inset_point(Position::Left, small), (400.0, 300.0));
-        assert_eq!(release_inset_point(Position::Right, small), (400.0, 300.0));
-        assert_eq!(release_inset_point(Position::Top, small), (400.0, 300.0));
-        assert_eq!(release_inset_point(Position::Bottom, small), (400.0, 300.0));
-    }
-
-    #[test]
     fn normalized_points_round_trip_to_the_same_coordinates() {
         let layouts = [OUTPUT, (0, 0, 3840, 2160), (-100, -50, 3840, 2160)];
         for layout in layouts {
@@ -1365,5 +1353,43 @@ mod tests {
             union_rects([(0, 0, 1920, 1080), (1920, 200, 2560, 1440)].into_iter()),
             Some((0, 0, 4480, 1640))
         );
+    }
+
+    #[test]
+    fn center_point_uses_output_midpoint() {
+        assert_eq!(center_point((0, 0, 1536, 864)), (768.0, 432.0));
+        assert_eq!(center_point(OUTPUT), (1060.0, 590.0));
+    }
+
+    #[test]
+    fn outer_output_rects_select_asymmetric_edge_outputs_and_round_trip() {
+        let single = [(0, 0, 1536, 864)];
+        for pos in [
+            Position::Left,
+            Position::Right,
+            Position::Top,
+            Position::Bottom,
+        ] {
+            assert_eq!(outer_output_rects(&single, pos), single);
+        }
+
+        let dual = [(0, 0, 1440, 810), (1440, 0, 2048, 1152)];
+        let left = outer_output_rects(&dual, Position::Left);
+        let right = outer_output_rects(&dual, Position::Right);
+        assert_eq!(left, vec![(0, 0, 1440, 810)]);
+        assert_eq!(right, vec![(1440, 0, 2048, 1152)]);
+
+        let left_center = center_point(left[0]);
+        let right_center = center_point(right[0]);
+        assert_eq!(left_center, (720.0, 405.0));
+        assert_eq!(right_center, (2464.0, 576.0));
+
+        let layout = union_rects(dual.into_iter()).expect("layout");
+        for center in [left_center, right_center] {
+            let (nx, ny) = normalize_point(center, layout).expect("normalized center");
+            let (x, y) = to_layout((f64::from(nx), f64::from(ny)), layout);
+            assert!((x - center.0).abs() < 0.01, "x {x} != {}", center.0);
+            assert!((y - center.1).abs() < 0.01, "y {y} != {}", center.1);
+        }
     }
 }
